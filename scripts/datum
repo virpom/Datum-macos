@@ -16,6 +16,17 @@ set -euo pipefail
 # тогда Electron работает как обычный Node и окна не даёт.
 unset ELECTRON_RUN_AS_NODE
 
+# Встроенный агент. Системный `claude` у автора ходит через прокси
+# 127.0.0.1:10808, которого здесь нет, а аккаунт Anthropic без баланса:
+# по умолчанию агент запускается через plusvibe (см. claude-plusvibe).
+# Свой агент — DATUM_CLAUDE=<путь>, системный — DATUM_CLAUDE=/path/to/claude.
+if [[ -z "${DATUM_CLAUDE:-}" && -x "$HOME/.local/bin/claude-plusvibe" ]]; then
+  export DATUM_CLAUDE="$HOME/.local/bin/claude-plusvibe"
+  # Прокси автора на этой машине не слушается: пустое значение — «без прокси»
+  # (см. agent.ts: пустая строка для Node означает «взять из окружения»).
+  export DATUM_PROXY="${DATUM_PROXY-}"
+fi
+
 self=$(readlink -f "${BASH_SOURCE[0]}")
 root=$(cd "$(dirname "$self")/.." && pwd)
 python="$root/.venv/bin/python"
