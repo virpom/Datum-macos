@@ -562,6 +562,11 @@ app.whenReady().then(async () => {
   origin = `http://127.0.0.1:${handshake.port}`;
   lockDownSession(origin);
   await createWindow();
+  // Путь из Finder мог прийти до готовности окна — открываем его теперь.
+  while (pendingOpen.length) {
+    const next = pendingOpen.shift();
+    if (next) await openFromFinder(next);
+  }
   console.log(`Datum: проект ${project}, сервер ${origin}, графика ${gpuMode}`);
 }).catch((e: unknown) => {
   fatal("Datum не запустился", e instanceof Error ? e.stack ?? e.message : String(e));
@@ -584,8 +589,43 @@ function fatal(title: string, message: string): void {
   app.quit();
 }
 
+// macOS: двойной клик по папке проекта или по файлу .datum в Finder. Система
+// шлёт это событие ДО готовности приложения, поэтому путь запоминается и
+// открывается после старта; если окно уже есть — сразу в нём.
+const pendingOpen: string[] = [];
+app.on("open-file", (event, file) => {
+  event.preventDefault();
+  pendingOpen.push(file);
+  if (app.isReady() && win && !switching) {
+    const next = pendingOpen.shift();
+    if (next) void openFromFinder(next);
+  }
+});
+// Второй запуск (открыли ещё один проект из Finder при работающем Datum):
+// проект уходит в то же окно, а не открывается вторым экземпляром.
+app.on("second-instance", (_event, argv) => {
+  const dir = projectFromArgv(argv);
+  if (dir && win && !switching) void switchProject(dir);
+  win?.focus();
+});
+
+/** Открыть то, что пришло из Finder: папку проекта или архив .datum. */
+async function openFromFinder(file: string): Promise<void> {
+  if (!win) return;
+  if (fs.statSync(file).isDirectory()) {
+    if (fs.existsSync(path.join(file, "datum.toml"))) await switchProject(file);
+    return;
+  }
+  const unpacked = await unpackArchive(file);
+  if (unpacked.ok) await switchProject(unpacked.project);
+  else fatal("Архив не открылся", unpacked.error);
+}
+
 // Сервер обязан умереть вместе с окном: иначе он останется сиротой, держа
-// порт и процессы сборки.
+// порт и процессы сборки. На macOS приложение принято оставлять живым после
+// закрытия окна (значок в Dock), но здесь цена — осиротевший сервер и
+// работающий claude, поэтому выходим целиком: поведение как у Linux-версии,
+// и о нём сказано в README.
 app.on("window-all-closed", () => app.quit());
 app.on("before-quit", () => {
   quitting = true;

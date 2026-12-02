@@ -59,6 +59,30 @@ Plist="$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile datum.icns" "$Plist" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string datum.icns" "$Plist"
 
+# Ассоциации: .datum — архив проекта, папка с datum.toml — проект. Без них
+# двойной клик в Finder не знает, чем открывать, а «Открыть в…» не предлагает
+# Datum.
+/usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$Plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string 'Проект Datum'" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Editor" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Owner" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string ru.virprom.datum.project" "$Plist"
+# Объявление самого типа: расширение .datum и папка проекта.
+/usr/libexec/PlistBuddy -c "Delete :UTExportedTypeDeclarations" "$Plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations array" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0 dict" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0:UTTypeIdentifier string ru.virprom.datum.project" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0:UTTypeDescription string 'Проект Datum'" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0:UTTypeConformsTo array" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0:UTTypeConformsTo:0 string public.data" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0:UTTypeConformsTo:1 string public.folder" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0:UTTypeTagSpecification dict" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension array" "$Plist"
+/usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension:0 string datum" "$Plist"
+
 # Бинарник Electron НЕ трогаем: по имени файла он узнаёт себя (с другим именем
 # запускается как обычный Node), а имя в Dock берётся из CFBundleName. Вместо
 # подмены бинарника кладём приложение туда, где Electron ищет его сам —
