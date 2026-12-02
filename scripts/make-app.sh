@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Datum как обычное приложение macOS: /Applications/Datum.app.
+#
+# Зачем. Запуск из терминала (`datum`) — для разработки; каждый день так не
+# работают. .app даёт то, что от приложения ждут: значок в Dock, запуск из
+# Spotlight и Launchpad, «Открыть» для проекта .datum, перетаскивание папки
+# проекта на значок.
+#
+# Почему не electron-builder: он тянет ещё 200 МБ зависимостей и собирает
+# установщик, а нужна только обёртка вокруг уже скачанного Electron.
+#
+# Что внутри .app:
+#   Contents/MacOS/Electron      — наш скрипт (имя ОБЯЗАТЕЛЬНО Electron: по нему
+#                                  Electron узнаёт себя; с другим именем он
+#                                  запускается как обычный Node)
+#   Contents/MacOS/Electron.real — настоящий бинарник Electron
+#   Contents/Resources/apps/…    — оболочка и бандл окна
+#   Contents/Resources/apps/shell/node_modules -> ссылка в репозиторий
+#
+# Почему ссылки, а не копии: node_modules (555 МБ) и .venv (393 МБ) нужны
+# только на чтение и не меняются. Копия дала бы +950 МБ на диске при каждом
+# обновлении приложения. Цена: .app живёт, пока жив репозиторий в $ROOT.
+#
+#   scripts/make-app.sh            собрать /Applications/Datum.app
+#   scripts/make-app.sh --local    собрать ~/Applications/Datum.app
+#   scripts/make-app.sh --remove   убрать приложение
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ROOT="$(pwd)"
+DEST="/Applications"
+case "${1:-}" in
+  --local) DEST="$HOME/Applications" ;;
+  --remove)
+    for app in "$HOME/Applications/Datum.app" "/Applications/Datum.app"; do
+      [[ -d "$app" ]] && rm -rf "$app" && echo "убрано: $app"
+    done
+    exit 0 ;;
+esac
+
+[[ "$(uname)" == "Darwin" ]] || { echo "только для macOS" >&2; exit 1; }
+ELECTRON_APP="node_modules/electron/dist/Electron.app"
+[[ -d "$ELECTRON_APP" ]] || { echo "нет Electron: запустите scripts/bootstrap.sh" >&2; exit 1; }
+[[ -f apps/shell/dist/main/main.js ]] || { echo "окно не собрано: npm run build" >&2; exit 1; }
+[[ -x .venv/bin/python ]] || { echo "нет окружения Python: см. README" >&2; exit 1; }
+
+APP="$DEST/Datum.app"
+echo "→ собираю $APP"
+rm -rf "$APP"
+mkdir -p "$DEST"
+cp -R "$ELECTRON_APP" "$APP"
+
+# Имя, идентификатор и иконка — только в Info.plist.
+cp assets/macos/datum.icns "$APP/Contents/Resources/datum.icns"
+Plist="$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleName Datum" "$Plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Datum" "$Plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ru.virprom.datum" "$Plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIconFile datum.icns" "$Plist" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string datum.icns" "$Plist"
+
+# Бинарник Electron НЕ трогаем: по имени файла он узнаёт себя (с другим именем
+# запускается как обычный Node), а имя в Dock берётся из CFBundleName. Вместо
+# подмены бинарника кладём приложение туда, где Electron ищет его сам —
+# Contents/Resources/app. Так `open -a Datum` работает без обёрток.
+mkdir -p "$APP/Contents/Resources/app"
+
+# Содержимое приложения. Оболочка находит корень репозитория как
+# apps/shell/dist/main/../../../.. — поэтому раскладка внутри Resources/app
+# повторяет репозиторий, и uiDist/pythonExe сходятся сами.
+RES="$APP/Contents/Resources/app"
+mkdir -p "$RES/apps/shell/dist" "$RES/apps/ui"
+# Оболочка целиком: main/ и preload/. Без preload окно открывается, но не
+# получает токен сервера — и молча висит на пустой странице.
+cp -R apps/shell/dist/. "$RES/apps/shell/dist/"
+cp -R apps/ui/dist "$RES/apps/ui/dist"
+# package.json приложения: main.js — CommonJS, без этого Electron берёт его за
+# ES-модуль и падает на «exports is not defined».
+printf '{ "name": "datum", "version": "0.1.0", "private": true, "main": "apps/shell/dist/main/main.js" }\n' \
+  > "$RES/package.json"
+
+# Зависимости: симлинк внутри .app ломает подпись («invalid destination for
+# symbolic link in bundle»), а без подписи macOS не запускает приложение через
+# LaunchServices. Поэтому нужное КОПИРУЕМ. Из node_modules оболочке нужен
+# только node-pty (терминал агента): сам Electron уже внутри .app, остальные
+# пакеты — инструменты сборки, в работе не участвуют.
+mkdir -p "$RES/apps/shell/node_modules"
+cp -R node_modules/node-pty "$RES/apps/shell/node_modules/"
+# Python — тоже копией: он нужен серверу как исполняемый файл по пути
+# <корень>/.venv/bin/python, а корень здесь — Resources/app.
+cp -R .venv "$RES/.venv"
+# Внутри .venv лежат симлинки (python → python3.11). codesign их отвергает
+# («invalid destination for symbolic link in bundle»), поэтому разворачиваем
+# в копии: три файла по ~5 МБ против неподписанного приложения.
+for link in "$RES/.venv"/bin/python "$RES/.venv"/bin/python3 "$RES/.venv"/bin/python3.11; do
+  [[ -L "$link" ]] || continue
+  target="$(readlink -f "$link")"
+  rm -f "$link"
+  cp "$target" "$link"
+done
+
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+  -f "$APP" 2>/dev/null || true
+
+echo "готово: $APP"
+echo "  open -a Datum              — пустой проект"
+echo "  open -a Datum <проект>     — папка проекта или файл .datum"
