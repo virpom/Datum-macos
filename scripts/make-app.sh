@@ -109,19 +109,28 @@ printf '{ "name": "datum", "version": "0.1.0", "private": true, "main": "apps/sh
 # только node-pty (терминал агента): сам Electron уже внутри .app, остальные
 # пакеты — инструменты сборки, в работе не участвуют.
 mkdir -p "$RES/apps/shell/node_modules"
-cp -R node_modules/node-pty "$RES/apps/shell/node_modules/"
-# Python — тоже копией: он нужен серверу как исполняемый файл по пути
-# <корень>/.venv/bin/python, а корень здесь — Resources/app.
-cp -R .venv "$RES/.venv"
-# Внутри .venv лежат симлинки (python → python3.11). codesign их отвергает
+cp -al node_modules/node-pty "$RES/apps/shell/node_modules/"
+# Python — ЖЁСТКИМИ ССЫЛКАМИ, а не копией: .venv весит 393 МБ, а ссылки на те
+# же данные занимают 3 МБ и остаются обычными файлами для codesign. Замерено:
+# cp -R давал +393 МБ, cp -al — +3 МБ, подпись в обоих случаях проходит.
+# Цена: правка пакетов в репозитории видна и в .app (это те же файлы).
+cp -al .venv "$RES/.venv"
+# Внутри .venv есть симлинки (python → python3.11). Именно они ломают подпись
 # («invalid destination for symbolic link in bundle»), поэтому разворачиваем
-# в копии: три файла по ~5 МБ против неподписанного приложения.
+# их в обычные файлы: три штуки по ~5 МБ.
 for link in "$RES/.venv"/bin/python "$RES/.venv"/bin/python3 "$RES/.venv"/bin/python3.11; do
   [[ -L "$link" ]] || continue
   target="$(readlink -f "$link")"
   rm -f "$link"
   cp "$target" "$link"
 done
+
+# Подпись: изменение Info.plist ломает исходную ad-hoc подпись Electron, а без
+# подписи macOS не запускает приложение из Finder. Переподписываем ad-hoc.
+codesign --force --deep --sign - "$APP" 2>&1 | grep -v "replacing existing" || true
+codesign --verify --deep --strict "$APP" 2>/dev/null \
+  && echo "  подпись: ок" \
+  || echo "  подпись: НЕ прошла — проверьте симлинки внутри бандла" >&2
 
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
   -f "$APP" 2>/dev/null || true
