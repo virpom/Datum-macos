@@ -156,6 +156,10 @@ Claude Code на первом запуске спрашивает подтвер
 
 ### Обновление форка
 
+Этот форк — [virpom/Datum-macos](https://github.com/virpom/Datum-macos): оригинал
+плюс правки под macOS. Версия отличается от апстрима, чтобы было видно, что
+запущено (`datum status`).
+
 ```sh
 scripts/update-upstream.sh          # показать новое и перенести правки
 scripts/update-upstream.sh --check  # только показать

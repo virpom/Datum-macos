@@ -1,6 +1,6 @@
 {
   "name": "datum",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "Инструмент проектирования и прототипирования для 3D-печати в паре с ИИ",
   "scripts": {
