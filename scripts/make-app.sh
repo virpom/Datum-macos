@@ -103,6 +103,11 @@ cp -R apps/ui/dist "$RES/apps/ui/dist"
 printf '{ "name": "datum", "version": "0.1.0", "private": true, "main": "apps/shell/dist/main/main.js" }\n' \
   > "$RES/package.json"
 
+# Плагин Claude Code: навык конструирования, критик, аудит. Без него агент
+# отказывается запускаться — и правильно: без навыка он не знает правил
+# проекта. Оболочка ищет его как <корень>/plugin, а корень здесь — Resources/app.
+cp -R plugin "$RES/plugin"
+
 # Зависимости: симлинк внутри .app ломает подпись («invalid destination for
 # symbolic link in bundle»), а без подписи macOS не запускает приложение через
 # LaunchServices. Поэтому нужное КОПИРУЕМ. Из node_modules оболочке нужен
