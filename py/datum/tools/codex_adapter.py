@@ -73,7 +73,12 @@ def _args(handshake: Path, plugin: Path) -> tuple[list[str], dict[str, str]]:
         )
         role_file = handshake.parent / f"{role}.toml"
         settings = {"name": role, "description": description, "developer_instructions": instructions}
-        with role_file.open("x", encoding="utf-8") as out:
+        # Режим "x" — «только создать»: если файл остался от прошлого запуска
+        # (оболочку убили, сеанс прервался), второй запуск падал с
+        # FileExistsError и агент не стартовал вовсе. Перезаписываем: имя
+        # файла уникально для сеанса (каталог рукопожатия), а старое
+        # содержимое никому не нужно.
+        with role_file.open("w", encoding="utf-8") as out:
             for key, value in settings.items():
                 out.write(f"{key} = {_toml(value)}\n")
             out.write("\n[features]\nshell_tool = false\napps = false\nplugins = false\n"
