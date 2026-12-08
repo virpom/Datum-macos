@@ -21,23 +21,151 @@ from datum.build.worker import (MEMORY_LIMIT_ENFORCED, BuildWorker, LimitTooLow,
 FAST = WorkerLimits(wall_seconds=20.0, grace_seconds=0.5)
 
 
-@pytest.fixture(autouse=True)
-def _test_fork_mechanics_only(monkeypatch):
-    """Здесь проверяется механика BuildWorker, включая отмену чужого процесса.
-
-    Задания в этих тестах намеренно локальные (лямбды/замыкания), а production-
-    путь macOS обязан быть pickle-совместимым и идти через spawn. Поэтому
-    низкоуровневые тесты явно подменяют выбор старта, не меняя production-настройку
-    DATUM_WORKER_SPAWN; реальный macOS spawn проверяется в соседнем файле.
-    """
-    import datum.build.worker as module
-
-    monkeypatch.setattr(module.BuildWorker, "_needs_spawn", staticmethod(lambda: False))
-
-
 # ------------------------------------------------------------------ обычный ход
 def _ok():
     return ({"status": "ok", "answer": 42}, b"\x01\x02")
+
+
+def _sum_job(a, b=0):
+    return ({"status": "ok", "sum": a + b}, b"")
+
+
+def _raise_job():
+    raise ValueError("так вышло")
+
+
+def _memory_hog():
+    blob = bytearray(8_000_000_000)
+    if not MEMORY_LIMIT_ENFORCED:
+        for page in range(0, len(blob), 65536):
+            blob[page] = 1
+    return ({"status": "ok", "n": len(blob)}, b"")
+
+
+def _cpu_loop():
+    while True:
+        sum(i * i for i in range(10_000))
+
+
+def _stage_cpu_loop():
+    with stage("проверка подставка.стенки"):
+        with stage("сборка детали подставка"):
+            pass
+        _cpu_loop()
+
+
+def _sleep_job(seconds):
+    time.sleep(seconds)
+    return ({"status": "ok"}, b"")
+
+
+def _network_job():
+    import asyncio
+    import socket
+
+    async def hi():
+        return "жив"
+
+    out = {"asyncio": asyncio.run(hi())}
+    a, b = socket.socketpair()
+    a.close(); b.close()
+    out["socketpair"] = "ок"
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(("1.1.1.1", 80))
+        out["outbound"] = "прошёл"
+    except PermissionError as e:
+        out["outbound"] = f"запрещён: {e}"
+    try:
+        socket.getaddrinfo("example.com", 80)
+        out["dns"] = "прошёл"
+    except PermissionError:
+        out["dns"] = "запрещено"
+    return ({"status": "ok", **out}, b"")
+
+
+def _localhost_dns_job():
+    import socket
+    try:
+        socket.getaddrinfo("localhost", 80)
+        result = "разрешено"
+    except PermissionError:
+        result = "запрещено"
+    return ({"status": "ok", "dns": result}, b"")
+
+
+def _hard_crash_job():
+    os.kill(os.getpid(), signal.SIGSEGV)
+
+
+def _limit_crash_job(limit, inherited):
+    import mmap
+    from datum.build.worker import guard_mb_of
+
+    held = mmap.mmap(-1, 520 * 1024 * 1024)
+    if not MEMORY_LIMIT_ENFORCED:
+        target, step = 0.9 * (limit - inherited), 8 * 1024 * 1024
+        for start in range(0, len(held), step):
+            for page in range(start, min(start + step, len(held)), 4096):
+                held[page] = 1
+            if guard_mb_of(os.getpid()) - inherited >= target:
+                break
+    time.sleep(0.3)
+    os.kill(os.getpid(), signal.SIGSEGV)
+
+
+def _crash_job():
+    os.kill(os.getpid(), signal.SIGSEGV)
+
+
+def _malloc_churn_job():
+    import threading
+    from datum.build.worker import current_vsize_mb
+
+    before = current_vsize_mb()
+    stop = time.perf_counter() + 0.5
+    def churn():
+        while time.perf_counter() < stop:
+            blobs = [bytearray(64_000) for _ in range(50)]
+            del blobs
+    threads = [threading.Thread(target=churn) for _ in range(16)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join()
+    return ({"status": "ok", "grew_mb": current_vsize_mb() - before}, b"")
+
+
+def _silent_exit_job():
+    os._exit(7)
+
+
+def _ignore_term_job(marker):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    marker.touch()
+    time.sleep(60)
+
+
+def _process_group_job(marker):
+    child = subprocess.Popen(["sleep", "120"])
+    marker.write_text(str(child.pid))
+    time.sleep(60)
+
+
+def _wait_for_marker(marker):
+    deadline = time.monotonic() + 10
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert marker.exists(), "потомок не дошёл до тестовой задачи"
+
+
+def _slow_job():
+    time.sleep(30)
+
+
+def _forever_marker(marker: str):
+    """Spawn-совместимая работа: сообщить pid и ждать смерти родителя."""
+    with open(marker, "w") as f:
+        f.write(str(os.getpid()))
+    while True:
+        pass
 
 
 def test_result_comes_back():
@@ -48,18 +176,12 @@ def test_result_comes_back():
 
 
 def test_arguments_are_passed():
-    def job(a, b=0):
-        return ({"status": "ok", "sum": a + b}, b"")
-
-    out = run_in_worker(job, 3, b=4, limits=FAST)
+    out = run_in_worker(_sum_job, 3, b=4, limits=FAST)
     assert out.payload["sum"] == 7
 
 
 def test_exception_becomes_a_result_not_a_crash():
-    def job():
-        raise ValueError("так вышло")
-
-    out = run_in_worker(job, limits=FAST)
+    out = run_in_worker(_raise_job, limits=FAST)
     assert out.status == "error"
     assert "ValueError" in out.message and "так вышло" in out.message
 
@@ -78,27 +200,16 @@ def test_memory_limit_is_enforced():
     вытесняет. Запас в 512 МБ оказался недостижим, сторож не срабатывал ни
     разу, и восьмигигабайтное выделение проходило как успешное.
     """
-    def job():
-        blob = bytearray(8_000_000_000)      # восемь гигабайт при пределе много меньше
-        if not MEMORY_LIMIT_ENFORCED:
-            for page in range(0, len(blob), 65536):
-                blob[page] = 1
-        return ({"status": "ok", "n": len(blob)}, b"")
-
     room = 512 if MEMORY_LIMIT_ENFORCED else 128
     limit = int(guard_mb_of(os.getpid())) + room
-    out = run_in_worker(job, limits=WorkerLimits(memory_mb=limit, wall_seconds=30.0))
+    out = run_in_worker(_memory_hog, limits=WorkerLimits(memory_mb=limit, wall_seconds=30.0))
     assert out.status in ("error", "killed"), out
     assert "памят" in out.message.lower() or "MemoryError" in out.message
 
 
 def test_cpu_limit_is_enforced():
-    def job():
-        while True:                          # чистый счёт, без системных вызовов
-            sum(i * i for i in range(10_000))
-
     t0 = time.perf_counter()
-    out = run_in_worker(job, limits=WorkerLimits(cpu_seconds=1, wall_seconds=30.0,
+    out = run_in_worker(_cpu_loop, limits=WorkerLimits(cpu_seconds=1, wall_seconds=30.0,
                                                  grace_seconds=0.5))
     took = time.perf_counter() - t0
     assert out.status in ("killed", "error"), out
@@ -107,14 +218,7 @@ def test_cpu_limit_is_enforced():
 
 def test_the_refusal_names_the_stage_that_ate_the_time():
     """«Исчерпан предел» без этапа отправлял гадать: сборка это или проверка."""
-    def job():
-        with stage("проверка подставка.стенки"):
-            with stage("сборка детали подставка"):
-                pass                         # вложенный этап кончился
-            while True:
-                sum(i * i for i in range(10_000))
-
-    out = run_in_worker(job, limits=WorkerLimits(cpu_seconds=1, wall_seconds=30.0,
+    out = run_in_worker(_stage_cpu_loop, limits=WorkerLimits(cpu_seconds=1, wall_seconds=30.0,
                                                  grace_seconds=0.5))
     assert out.status == "killed", out
     assert "SIGXCPU" in out.message
@@ -128,11 +232,8 @@ def test_stage_outside_a_worker_does_nothing():
 
 
 def test_wall_clock_limit_is_enforced():
-    def job():
-        time.sleep(60)                       # процессорное время не тратится
-
     t0 = time.perf_counter()
-    out = run_in_worker(job, limits=WorkerLimits(wall_seconds=1.0, grace_seconds=0.5))
+    out = run_in_worker(_sleep_job, 60, limits=WorkerLimits(wall_seconds=1.0, grace_seconds=0.5))
     assert out.status == "timeout"
     assert "не уложилась" in out.message
     assert time.perf_counter() - t0 < 10.0
@@ -145,32 +246,7 @@ def test_outbound_network_is_blocked_but_local_sockets_work():
     работы: он создаёт себе локальную пару сокетов для пробуждения цикла.
     Запрещается именно выход наружу.
     """
-    def job():
-        import asyncio
-        import socket
-
-        out = {}
-
-        async def hi():
-            return "жив"
-
-        out["asyncio"] = asyncio.run(hi())
-        a, b = socket.socketpair()
-        a.close(); b.close()
-        out["socketpair"] = "ок"
-        try:
-            socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(("1.1.1.1", 80))
-            out["outbound"] = "прошёл"
-        except PermissionError as e:
-            out["outbound"] = f"запрещён: {e}"
-        try:
-            socket.getaddrinfo("example.com", 80)
-            out["dns"] = "прошёл"
-        except PermissionError:
-            out["dns"] = "запрещено"
-        return ({"status": "ok", **out}, b"")
-
-    out = run_in_worker(job, limits=FAST)
+    out = run_in_worker(_network_job, limits=FAST)
     assert out.ok, out
     assert out.payload["asyncio"] == "жив"
     assert out.payload["socketpair"] == "ок"
@@ -180,25 +256,14 @@ def test_outbound_network_is_blocked_but_local_sockets_work():
 
 
 def test_network_can_be_allowed():
-    def job():
-        import socket
-
-        try:
-            socket.getaddrinfo("localhost", 80)
-            return ({"status": "ok", "dns": "разрешено"}, b"")
-        except PermissionError:
-            return ({"status": "ok", "dns": "запрещено"}, b"")
-
-    out = run_in_worker(job, limits=WorkerLimits(allow_network=True, wall_seconds=20.0))
+    out = run_in_worker(_localhost_dns_job,
+                        limits=WorkerLimits(allow_network=True, wall_seconds=20.0))
     assert out.ok and out.payload["dns"] == "разрешено"
 
 
 # ------------------------------------------------------------------ падения
 def test_hard_crash_is_reported_not_propagated():
-    def job():
-        os.kill(os.getpid(), signal.SIGSEGV)
-
-    out = run_in_worker(job, limits=FAST)
+    out = run_in_worker(_hard_crash_job, limits=FAST)
     assert out.status == "killed"
     assert "ядро" in out.message
 
@@ -228,29 +293,8 @@ def test_a_crash_at_the_memory_limit_is_called_lack_of_memory():
         room = 128
         limit = int(inherited) + room
 
-    def job():
-        import mmap
-
-        held = mmap.mmap(-1, 520 * 1024 * 1024)   # резерв адресов, без касания
-        if not MEMORY_LIMIT_ENFORCED:
-            # macOS: резерв адресов памятью не считается, и сторож смотрит на
-            # занятую. Трогаем листы, пока рост не дойдёт до доли запаса, — и
-            # НЕ дальше: перейди мы предел, сработал бы сторож, и проверялось
-            # бы опознание смерти сторожа, а не падения у предела.
-            from datum.build.worker import guard_mb_of
-
-            target = 0.9 * room
-            step = 8 * 1024 * 1024
-            for start in range(0, len(held), step):
-                for page in range(start, start + step, 4096):
-                    held[page] = 1
-                if guard_mb_of(os.getpid()) - inherited >= target:
-                    break
-        time.sleep(0.3)
-        os.kill(os.getpid(), signal.SIGSEGV)
-        return ({"status": "ok", "n": len(held)}, b"")
-
-    out = run_in_worker(job, limits=WorkerLimits(memory_mb=limit, wall_seconds=20.0,
+    out = run_in_worker(_limit_crash_job, limit, inherited if not MEMORY_LIMIT_ENFORCED else 0,
+                        limits=WorkerLimits(memory_mb=limit, wall_seconds=20.0,
                                                  grace_seconds=0.5))
     assert out.status == "killed"
     assert "не хватило памяти" in out.message, out.message
@@ -266,10 +310,7 @@ def test_a_heavy_parent_does_not_turn_every_crash_into_lack_of_memory():
 
     ballast = mmap.mmap(-1, 3 * 1024 ** 3)   # родитель «разросся»: резерв адресов
     try:
-        def job():
-            os.kill(os.getpid(), signal.SIGSEGV)
-
-        out = run_in_worker(job, limits=FAST)
+        out = run_in_worker(_crash_job, limits=FAST)
     finally:
         ballast.close()
     assert out.status == "killed"
@@ -280,27 +321,7 @@ def test_malloc_arenas_do_not_eat_the_address_space():
     """glibc заводит по арене malloc в 64 МБ адресов на каждый поток, а предел
     потомка — предел адресов. На 16 потоках manifold3d это гигабайт пустых
     резервов, которых хватало, чтобы уронить импорт большой модели."""
-    def job():
-        import threading
-
-        from datum.build.worker import current_vsize_mb as vsize
-
-        before = vsize()
-        stop = time.perf_counter() + 0.5
-
-        def churn():
-            while time.perf_counter() < stop:
-                blobs = [bytearray(64_000) for _ in range(50)]
-                del blobs
-
-        threads = [threading.Thread(target=churn) for _ in range(16)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        return ({"status": "ok", "grew_mb": vsize() - before}, b"")
-
-    out = run_in_worker(job, limits=FAST)
+    out = run_in_worker(_malloc_churn_job, limits=FAST)
     assert out.ok, out.message
     # Каждый поток ещё держит свой стек (8 МБ адресов) — это честные 128 МБ;
     # арены на 16 потоков дали бы сверху до гигабайта.
@@ -308,19 +329,13 @@ def test_malloc_arenas_do_not_eat_the_address_space():
 
 
 def test_silent_exit_is_reported():
-    def job():
-        os._exit(7)
-
-    out = run_in_worker(job, limits=FAST)
+    out = run_in_worker(_silent_exit_job, limits=FAST)
     assert out.status == "killed" and "без результата" in out.message
 
 
 # ------------------------------------------------------------------ отмена
 def test_cancel_stops_a_long_job():
-    def job():
-        time.sleep(60)
-
-    w = BuildWorker(job, limits=WorkerLimits(wall_seconds=60.0, grace_seconds=0.5)).start()
+    w = BuildWorker(_sleep_job, (60,), limits=WorkerLimits(wall_seconds=60.0, grace_seconds=0.5)).start()
     time.sleep(0.3)
     t0 = time.perf_counter()
     w.cancel()
@@ -329,44 +344,41 @@ def test_cancel_stops_a_long_job():
     assert time.perf_counter() - t0 < 5.0, "отмена не должна ждать долго"
 
 
-def test_cancel_kills_a_job_that_ignores_sigterm():
+def test_cancel_kills_a_job_that_ignores_sigterm(tmp_path):
     """SIGTERM не прерывает вычисление в C++ — на этот случай есть SIGKILL."""
-    def job():
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        time.sleep(60)
-
-    w = BuildWorker(job, limits=WorkerLimits(wall_seconds=60.0, grace_seconds=0.5)).start()
-    time.sleep(0.3)
-    t0 = time.perf_counter()
-    w.cancel()
-    out = w.wait()
+    marker = tmp_path / "ready"
+    w = BuildWorker(_ignore_term_job, (marker,),
+                    limits=WorkerLimits(wall_seconds=60.0, grace_seconds=0.5)).start()
+    try:
+        _wait_for_marker(marker)
+    finally:
+        t0 = time.perf_counter()
+        w.cancel()
+        out = w.wait()
     assert out.status == "cancelled"
     assert out.exit_code == -signal.SIGKILL, "должен быть добит SIGKILL"
     assert time.perf_counter() - t0 < 5.0
 
 
-def test_whole_process_group_is_killed():
+def test_whole_process_group_is_killed(tmp_path):
     """Скрипт мог породить подпроцесс — сирот оставаться не должно."""
-    # Внук узнаётся по необычной длительности sleep, а не по комментарию в
-    # команде: bash в роли /bin/sh (Arch) исполняет единственную команду
-    # напрямую, и `sleep 120 # метка` превращался в голый `sleep 120` —
-    # тест не находил внука, хотя тот жил. dash (Debian) держал метку.
-    duration = "120.424242"
-    marker = r"^sleep 120\.424242$"
-
-    def job():
-        subprocess.Popen(["/bin/sh", "-c", f"sleep {duration}"])
-        time.sleep(60)
-
-    w = BuildWorker(job, limits=WorkerLimits(wall_seconds=60.0, grace_seconds=0.5)).start()
-    time.sleep(0.6)
-    alive = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True)
-    assert alive.stdout.split(), "подпроцесс должен был запуститься"
-    w.cancel()
-    w.wait()
-    time.sleep(0.4)
-    left = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True)
-    assert not left.stdout.split(), f"остались сироты: {left.stdout.split()}"
+    marker = tmp_path / "pid"
+    w = BuildWorker(_process_group_job, (marker,),
+                    limits=WorkerLimits(wall_seconds=60.0, grace_seconds=0.5)).start()
+    try:
+        _wait_for_marker(marker)
+        pid = int(marker.read_text())
+        assert os.getpgid(pid) == w.pid
+    finally:
+        w.cancel()
+        w.wait()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        state = _process_state(pid)
+        if state is None or state.startswith("Z"):
+            return
+        time.sleep(0.05)
+    pytest.fail(f"остался подпроцесс: {pid}")
 
 
 # ------------------------------------------------------------------ чистота
@@ -375,14 +387,11 @@ def test_no_temp_files_left_even_when_the_child_is_killed():
 
     Первая версия уборки удаляла только result.bin, и каталог оставался навсегда.
     """
-    def slow():
-        time.sleep(30)
-
     before = {d for d in os.listdir("/tmp") if d.startswith("datum-worker-")}
 
     for _ in range(3):
         assert run_in_worker(_ok, limits=FAST).ok
-    w = BuildWorker(slow, limits=WorkerLimits(wall_seconds=60.0,
+    w = BuildWorker(_slow_job, limits=WorkerLimits(wall_seconds=60.0,
                                               grace_seconds=0.3)).start()
     time.sleep(0.2)
     w.cancel()
@@ -419,14 +428,7 @@ def test_limit_below_the_interpreter_footprint_is_refused():
         # На macOS низкий предел — не отказ, а решение сторожа. Проверяем
         # именно отсутствие отказа: запуск состоялся, а чем кончил процесс —
         # делом сторожа, и «не хватило памяти» тут честный исход, а не ошибка.
-        # Работа — замыкание нарочно: пиклящуюся функцию воркер отдал бы
-        # spawn'у, тот занял бы импортом больше этого предела, а стоял бы ещё
-        # в группе процессов pytest — и SIGTERM сторожа достался бы тестовому
-        # прогону. fork уходит в свою группу до того, как его успеют тронуть.
-        def job():
-            return ({"status": "ok", "answer": 42}, b"\x01\x02")
-
-        out = BuildWorker(job, limits=WorkerLimits(memory_mb=64, wall_seconds=10.0,
+        out = BuildWorker(_ok, limits=WorkerLimits(memory_mb=64, wall_seconds=10.0,
                                                    grace_seconds=0.3)).start().wait()
         assert out.ok or "не хватило памяти" in out.message, out.message
         return
@@ -532,33 +534,32 @@ def test_a_worker_dies_with_its_parent(tmp_path):
     import subprocess
     import sys
     import time
+    from pathlib import Path
 
     marker = tmp_path / "pid.txt"
-    # Работа — замыкание, и это здесь по делу: пиклящуюся функцию модуля
-    # воркер на macOS отдал бы spawn'у, а тот запускает новый интерпретатор с
-    # `-c` и пытается импортировать `__main__` скрипта — а его нет, и потомок
-    # падал с «Can't get attribute» ещё до записи pid. Замыкание же идёт через
-    # fork и проверяет ровно то, что задумано: умирает ли воркер с родителем.
+    # Функция верхнего уровня пиклится, поэтому на macOS проверяем watcher в
+    # production-пути spawn. Ожидание даёт время записать pid до смерти родителя.
     script = f"""
-import os, time
+import os, sys, time
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
 from datum.build.worker import BuildWorker
-# Это тест низкоуровневого pdeath-watcher: локальная функция намеренно
-# непикляема, поэтому явно выбираем fork только внутри изолированного теста.
-BuildWorker._needs_spawn = staticmethod(lambda: False)
-def make_forever():
-    def forever():
-        open({str(marker)!r}, "w").write(str(os.getpid()))
-        while True:
-            pass
-    return forever
-BuildWorker(make_forever()).start()
-time.sleep(2.0)
+from test_worker import _forever_marker
+worker = worker = BuildWorker(_forever_marker, ({str(marker)!r},)).start()
+from pathlib import Path
+marker = Path({str(marker)!r})
+deadline = time.monotonic() + 10
+while (not marker.exists() or not marker.read_text()) and time.monotonic() < deadline:
+    time.sleep(0.02)
 os._exit(0)                      # родитель умирает, не дождавшись
 """
     # Вывод — в никуда, а не в канал: иначе без починки выживший воркер держал
     # бы канал открытым, и тест висел бы до таймаута вместо внятного провала.
-    subprocess.run([sys.executable, "-c", script], cwd=os.getcwd(), timeout=60,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child_log = tmp_path / "child.log"
+    with child_log.open("w") as log:
+        subprocess.run([sys.executable, "-c", script], cwd=os.getcwd(), timeout=60,
+                       stdout=subprocess.DEVNULL, stderr=log)
+    assert marker.exists(), child_log.read_text(encoding="utf-8", errors="replace")
     pid = int(marker.read_text())
     for _ in range(100):
         try:

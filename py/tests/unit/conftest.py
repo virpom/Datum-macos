@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,13 @@ LATCH = ROOT / "examples" / "latch"
 
 #: То, что порождается работой и не должно переезжать в свежую копию.
 GENERATED = shutil.ignore_patterns(".datum", "snapshots", "__pycache__", "output")
+
+
+@pytest.fixture(autouse=True)
+def _importable_worker_jobs(monkeypatch):
+    if sys.platform == "darwin" or os.environ.get("DATUM_WORKER_SPAWN") == "1":
+        # Отдельный интерпретатор не наследует sys.path, дополненный pytest.
+        monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parent), prepend=os.pathsep)
 
 
 def copy_project(src: Path, dst: Path) -> Path:

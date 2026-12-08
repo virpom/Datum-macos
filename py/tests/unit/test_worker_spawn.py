@@ -1,28 +1,17 @@
-"""macOS: spawn вместо fork для production-работ.
-
-`test_worker.py` проверяет низкоуровневую механику отмены/лимитов, поэтому
-локально подменяет выбор старта на fork. Здесь проверяются production-гарантии:
-реальная операция сериализуется для spawn, выполняется после BLAS/геометрии в
-родителе, а непикляющаяся работа не откатывается на опасный macOS fork.
-"""
+"""Изолированные вычисления на macOS запускаются в чистом интерпретаторе."""
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
+from functools import partial
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from datum.build.worker import BuildWorker, WorkerLimits
-
-
-def _count_bodies():
-    """Работа воркера: посчитать кубик. Функция модуля — её возьмёт pickle."""
-    from datum.geom import box
-    from datum.geom.measure import vol
-
-    return ({"status": "ok", "bodies": 1, "volume": vol(box(0, 10, 0, 10, 0, 10))}, b"")
 
 
 def _geometry_in_parent() -> None:
@@ -40,8 +29,6 @@ def test_an_unpicklable_job_fails_closed_without_leaking_files():
     Иначе скрытая лямбда в новом production-вызове снова включает опасный fork
     после Accelerate, а отказ сериализации оставляет каталог результата.
     """
-    from datum.build.worker import BuildWorker, WorkerLimits
-
     temp = Path(tempfile.gettempdir())
     before = {p.name for p in temp.glob("datum-worker-*")}
     worker = BuildWorker(lambda: ({"status": "ok"}, b""), limits=WorkerLimits(wall_seconds=10))
@@ -53,62 +40,49 @@ def test_an_unpicklable_job_fails_closed_without_leaking_files():
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="spawn нужен только на macOS")
-def test_a_worker_runs_after_the_parent_counted_geometry():
-    """Родитель посчитал булеву операцию — потомок всё равно работает."""
+def test_a_production_job_runs_after_the_parent_counted_geometry():
+    """Production partial от модуля запускается после BLAS в родителе.
+
+    Используем то же тело задания, что и сервер.
+    """
+    from datum.server.jobs import _run_job_body
+
     _geometry_in_parent()
-    out = BuildWorker(_count_bodies, limits=WorkerLimits(wall_seconds=60.0)).start().wait()
+    fn = partial(_run_job_body, "datum_status", {}, None)
+    out = BuildWorker(fn, limits=WorkerLimits(wall_seconds=60.0)).start().wait()
     assert out.ok, out.message
-    assert out.payload["bodies"] == 1
-    assert out.payload["volume"] == pytest.approx(1000.0)
+    assert isinstance(out.payload.get("result"), dict)
+    assert "error" not in out.payload["result"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="spawn нужен только на macOS")
-def test_finished_spawn_workers_are_reaped_from_multiprocessing():
-    """Повторные серверные операции не оставляют мёртвые Process в active_children.
+def test_finished_workers_are_reaped():
+    from datum.server.jobs import _run_job_body
 
-    `_reap` через `os.waitpid` забирал OS-потомка, но не сообщал multiprocessing,
-    что его Process завершён. Каждый вызов check/build оставлял объект в
-    `active_children`; со временем росли дескрипторы/память и запутывалась
-    отмена. Проверяем несколько настоящих spawn-операций подряд.
-    """
-    import multiprocessing as mp
-
-    before = set(mp.active_children())
     for _ in range(3):
-        worker = BuildWorker(_count_bodies, limits=WorkerLimits(wall_seconds=30.0)).start()
-        out = worker.wait()
-        assert out.ok, out.message
-        assert set(mp.active_children()) == before
+        worker = BuildWorker(partial(_run_job_body, "datum_status", {}, None)).start()
+        pid = worker.pid
+        assert worker.wait().ok
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="spawn нужен только на macOS")
-def test_the_worker_is_a_real_new_process():
-    """spawn — это fork+exec: потомок не наследует память родителя.
-
-    Проверяется тем, что в потомке НЕТ переменной, выставленной в родителе
-    после старта интерпретатора: при fork она была бы видна.
-    """
-    import os
-
-    import datum.build.worker as module
-
-    os.environ["DATUM_SPAWN_PROBE"] = "родитель"
-    try:
-        code = "import os; print(os.environ.get('DATUM_SPAWN_PROBE', 'нет'))"
-        out = BuildWorker(_probe_env, limits=WorkerLimits(wall_seconds=60.0)).start().wait()
-    finally:
-        del os.environ["DATUM_SPAWN_PROBE"]
-    assert out.ok, out.message
-    assert out.payload["probe"] == "родитель", (
-        "переменная окружения наследуется и при spawn — проверка не о том")
-    assert out.payload["pid"] != os.getpid()
-
-
-def _probe_env():
-    import os
-
-    return ({"status": "ok", "probe": os.environ.get("DATUM_SPAWN_PROBE", "нет"),
-             "pid": os.getpid()}, b"")
+def test_clean_worker_does_not_rerun_callers_main(tmp_path):
+    marker = tmp_path / "main.txt"
+    script = tmp_path / "run.py"
+    script.write_text(f"""
+from pathlib import Path
+from functools import partial
+from datum.build.worker import run_in_worker
+from datum.server.jobs import _run_job_body
+with Path({str(marker)!r}).open('a') as f:
+    f.write('main\\n')
+out = run_in_worker(partial(_run_job_body, 'datum_status', {{}}, None))
+assert out.ok, out.message
+""", encoding="utf-8")
+    subprocess.run([sys.executable, str(script)], check=True, timeout=30)
+    assert marker.read_text() == "main\n"
 
 
 def test_unpicklable_job_never_forks_on_macos(monkeypatch):
