@@ -321,18 +321,20 @@ class _EmitTail:
 def _job_body(spec: OpSpec, kwargs: dict, emit_path: str | None = None):
     """Тело для дочернего процесса.
 
-    Не замыкание, а `functools.partial` от функции модуля: на macOS потомок
-    получается через spawn (см. `BuildWorker._needs_spawn`), а spawn передаёт
-    работу pickle'ом — замыкание он не возьмёт.
+    Передаётся ИМЯ операции, а не `spec`: в `OpSpec` есть лямбда, и pickle её
+    не берёт. Тогда потомок получался бы через fork (запасной путь), а на
+    macOS fork многопоточного процесса рушит numpy в BLAS — «SIGSEGV, упало
+    геометрическое ядро» на первой же проверке с матричным произведением.
     """
-    return functools.partial(_run_job_body, spec, kwargs, emit_path)
+    return functools.partial(_run_job_body, spec.name, kwargs, emit_path)
 
 
-def _run_job_body(spec: OpSpec, kwargs: dict, emit_path: str | None) -> tuple[dict, bytes]:
+def _run_job_body(name: str, kwargs: dict, emit_path: str | None) -> tuple[dict, bytes]:
     from datum.build.worker import emit_to
-    from datum.tools.ops import clear_project_cache
+    from datum.tools.ops import clear_project_cache   # регистрирует операции
+    from datum.tools.registry import OPS
 
     emit_to(emit_path)
     clear_project_cache()          # унаследованным соединением sqlite не пользуемся
-    result = asyncio.run(spec.fn(**kwargs))
+    result = asyncio.run(OPS[name].fn(**kwargs))
     return ({"status": "ok", "result": result}, b"")
