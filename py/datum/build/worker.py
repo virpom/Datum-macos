@@ -32,6 +32,7 @@ import pickle
 import resource
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -611,14 +612,46 @@ def _cap_malloc_arenas() -> None:
 
 def _child_main(fn, args: tuple, kwargs: dict, out_path: str,
                 limits: WorkerLimits, parent_pid: int = 0) -> None:
-    """Точка входа для spawn. Отдельная функция: multiprocessing передаёт её
-    по имени, а `_child` в модуле есть всегда."""
-    _child(fn, args, kwargs, out_path, limits, parent_pid)
+    """Старая точка входа multiprocessing spawn (оставлена для совместимости тестов)."""
+    code = _child(fn, args, kwargs, out_path, limits, parent_pid, exit_process=False)
+    raise SystemExit(code)
+
+
+def _spawn_entry() -> int:
+    """Прочитать job из одноразового файла и выполнить в чистом Python.
+
+    В отличие от multiprocessing `spawn`, новый `python -m` не импортирует
+    повторно `__main__` вызывающего CLI/pytest/MCP/ASGI-сервера. Это обязательно
+    для macOS BLAS: fork падает в Accelerate, а multiprocessing spawn повторно
+    запускает незакрытый __main__ приложения.
+    """
+    if len(sys.argv) != 3 or sys.argv[1] != "--datum-worker":
+        print("неверный запуск воркера", file=sys.stderr)
+        return 2
+    job_path = sys.argv[2]
+    try:
+        with open(job_path, "rb") as f:
+            fn, args, kwargs, out_path, limits, parent_pid = pickle.load(f)
+        return _child(fn, args, kwargs, out_path, limits, parent_pid,
+                      exit_process=False)
+    except BaseException as e:
+        # Ошибка чтения/запуска тоже обязана попасть родителю, не оставив его
+        # на таймауте с «потомок завершился без результата».
+        try:
+            _write_payload(Path(out_path), {"status": "error", "error": {
+                "reason": type(e).__name__, "message": str(e)}}, b"")
+        except Exception:
+            pass
+        return 1
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--datum-worker":
+    raise SystemExit(_spawn_entry())
 
 
 def _child(fn, args: tuple, kwargs: dict, out_path: str,
-           limits: WorkerLimits, parent_pid: int = 0) -> None:
-    """Точка входа дочернего процесса. Возврата отсюда нет — только os._exit."""
+           limits: WorkerLimits, parent_pid: int = 0, *, exit_process: bool = True) -> int:
+    """Точка входа. Fork завершает через os._exit; spawn возвращает код вызывающему."""
     code = 0
     if parent_pid:
         # Убийство группы — до setsid: иначе группа своя и сигнал отмены
@@ -692,7 +725,9 @@ def _child(fn, args: tuple, kwargs: dict, out_path: str,
         except Exception:             # pragma: no cover
             pass
     finally:
-        os._exit(code)                # без уборки интерпретатора: она тут лишняя
+        if exit_process:
+            os._exit(code)            # fork: не убирать унаследованные runtime-ресурсы
+    return code
 
 
 # ------------------------------------------------------------------ в родителе
@@ -716,9 +751,8 @@ class BuildWorker:
         # смерть у предела памяти отличается от падения ядра.
         self.peak_vsize_mb = 0.0
         self._inherited_mb = 0.0
-        #: Процесс multiprocessing при запуске через spawn (на macOS). Нужен,
-        #: чтобы никто не считал его чужим и не оставил зомби.
-        self._mp_proc = None
+        #: Процесс, запущенный чистым Python через `python -m datum.build.worker`.
+        self._spawn_proc: subprocess.Popen | None = None
 
     def __enter__(self) -> "BuildWorker":
         return self
@@ -844,24 +878,29 @@ class BuildWorker:
                 os._exit(99)                      # pragma: no cover
             return pid
 
-        ctx = mp.get_context("spawn")
-        cfg = ctx.Process(                      # type: ignore[attr-defined]
-            target=_child_main,
-            args=(self.fn, self.args, self.kwargs, str(self._out), self.limits,
-                  parent),
-            daemon=False,
-        )
-        cfg.start()
-        pid = cfg.pid
-        if pid is None:                           # pragma: no cover
-            raise RuntimeError("воркер не запустился")
-        # Объект нужен только чтобы дождаться и не оставить зомби: ждёт `_reap`
-        # по pid, а этот — чтобы multiprocessing не считал процесс своим.
-        self._mp_proc = cfg
-        return pid
+        # Не multiprocessing.spawn: тот повторно импортирует вызывающий
+        # `__main__` (CLI, pytest, MCP или ASGI), а у этих entrypoint нет
+        # обязательного `if __name__ == '__main__'` — запуск рекурсивно
+        # поднимал новые серверы/процессы. Свежий `python -m` импортирует
+        # только этот модуль и BLAS инициализирует уже чистое ядро.
+        import pickle
 
-    def _spawn_clean_entry(self, *args) -> None:  # pragma: no cover — точка входа
-        _child_main(*args)
+        job = self._dir / "job.pkl"
+        with open(job, "xb") as f:
+            pickle.dump((self.fn, self.args, self.kwargs, str(self._out), self.limits,
+                         parent), f, protocol=pickle.HIGHEST_PROTOCOL)
+        package_root = Path(__file__).resolve().parents[2]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(package_root) + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        child = subprocess.Popen(
+            [sys.executable, "-m", "datum.build.worker", "--datum-worker", str(job)],
+            cwd=package_root.parent, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        self._spawn_proc = child
+        return child.pid
 
     def cancel(self) -> None:
         """Отменить: сперва SIGTERM, потом, если не помогло, SIGKILL."""
@@ -900,6 +939,22 @@ class BuildWorker:
     def _reap(self, block: bool) -> int | None:
         if self.pid is None:
             return None
+        # multiprocessing owns spawn children: wait through its Process object,
+        # not os.waitpid. Raw waitpid reaped the OS child but left it in
+        # multiprocessing.active_children(); repeated checks accumulated dead
+        # Process objects forever (8 server jobs → 8 registered children).
+        proc = self._mp_proc
+        if proc is not None:
+            if block:
+                proc.join()
+            elif proc.is_alive():
+                return None
+            code = proc.exitcode
+            if code is None:                      # pragma: no cover
+                return None
+            proc.close()
+            self._mp_proc = None
+            return code
         try:
             pid, status = os.waitpid(self.pid, 0 if block else os.WNOHANG)
         except ChildProcessError:                 # pragma: no cover

@@ -63,6 +63,25 @@ def test_a_worker_runs_after_the_parent_counted_geometry():
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="spawn нужен только на macOS")
+def test_finished_spawn_workers_are_reaped_from_multiprocessing():
+    """Повторные серверные операции не оставляют мёртвые Process в active_children.
+
+    `_reap` через `os.waitpid` забирал OS-потомка, но не сообщал multiprocessing,
+    что его Process завершён. Каждый вызов check/build оставлял объект в
+    `active_children`; со временем росли дескрипторы/память и запутывалась
+    отмена. Проверяем несколько настоящих spawn-операций подряд.
+    """
+    import multiprocessing as mp
+
+    before = set(mp.active_children())
+    for _ in range(3):
+        worker = BuildWorker(_count_bodies, limits=WorkerLimits(wall_seconds=30.0)).start()
+        out = worker.wait()
+        assert out.ok, out.message
+        assert set(mp.active_children()) == before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="spawn нужен только на macOS")
 def test_the_worker_is_a_real_new_process():
     """spawn — это fork+exec: потомок не наследует память родителя.
 
