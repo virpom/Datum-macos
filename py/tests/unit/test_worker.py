@@ -21,6 +21,20 @@ from datum.build.worker import (MEMORY_LIMIT_ENFORCED, BuildWorker, LimitTooLow,
 FAST = WorkerLimits(wall_seconds=20.0, grace_seconds=0.5)
 
 
+@pytest.fixture(autouse=True)
+def _test_fork_mechanics_only(monkeypatch):
+    """Здесь проверяется механика BuildWorker, включая отмену чужого процесса.
+
+    Задания в этих тестах намеренно локальные (лямбды/замыкания), а production-
+    путь macOS обязан быть pickle-совместимым и идти через spawn. Поэтому
+    низкоуровневые тесты явно подменяют выбор старта, не меняя production-настройку
+    DATUM_WORKER_SPAWN; реальный macOS spawn проверяется в соседнем файле.
+    """
+    import datum.build.worker as module
+
+    monkeypatch.setattr(module.BuildWorker, "_needs_spawn", staticmethod(lambda: False))
+
+
 # ------------------------------------------------------------------ обычный ход
 def _ok():
     return ({"status": "ok", "answer": 42}, b"\x01\x02")
@@ -528,6 +542,9 @@ def test_a_worker_dies_with_its_parent(tmp_path):
     script = f"""
 import os, time
 from datum.build.worker import BuildWorker
+# Это тест низкоуровневого pdeath-watcher: локальная функция намеренно
+# непикляема, поэтому явно выбираем fork только внутри изолированного теста.
+BuildWorker._needs_spawn = staticmethod(lambda: False)
 def make_forever():
     def forever():
         open({str(marker)!r}, "w").write(str(os.getpid()))

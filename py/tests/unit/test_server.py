@@ -616,6 +616,65 @@ def test_isolated_jobs_queue_beyond_the_worker_limit(slow_project):
 
 
 
+def test_every_isolated_operation_is_spawn_serializable():
+    """Каждая серверная и CLI/MCP задача должна брать macOS spawn, не fork.
+
+    В OpSpec нельзя незаметно добавить лямбду: на Linux она унаследовалась бы
+    через fork, а на Mac снова включила бы BLAS SIGSEGV. Проверяется весь
+    реестр, обе production-обёртки.
+    """
+    import pickle
+
+    from datum.server.jobs import _job_body
+    from datum.tools.isolate import _job
+    from datum.tools.registry import OPS
+
+    isolated = [spec for spec in OPS.values() if spec.isolate]
+    assert isolated
+    for spec in isolated:
+        pickle.dumps(_job(spec.fn, {}))
+        pickle.dumps(_job_body(spec, {}, "/tmp/datum-emit.jsonl"))
+
+
+def test_concurrent_checks_use_clean_workers_after_blas_warmup(latch):
+    """Параллельные серверные проверки не форкают прогретый Accelerate.
+
+    На macOS `fork` после NumPy/BLAS иногда падал в libdispatch/cblas с SIGSEGV
+    («упало геометрическое ядро») при одновременно нажатом «Проверить» и
+    запросе агента. `OpSpec` содержит лямбду, поэтому тест также удерживает
+    регрессию pickling: серверный job обязан передавать в spawn имя операции.
+    """
+    import asyncio
+
+    import numpy as np
+
+    from datum.server.events import EventHub
+    from datum.server.jobs import JobManager
+    from datum.tools.registry import OPS
+
+    # Включить многопоточный Accelerate до старта обоих worker'ов — условие
+    # настоящего SIGSEGV на машине пользователя.
+    matrix = np.ones((512, 512), dtype=np.float64)
+    matrix @ matrix
+
+    async def scenario():
+        manager = JobManager(EventHub(), max_workers=2)
+        spec = OPS["check_run"]
+        jobs = [manager.submit(spec, {"project": str(latch), "fresh": True}, actor="agent")
+                for _ in range(2)]
+        try:
+            async with asyncio.timeout(120):
+                while any(job.status in {"pending", "running"} for job in jobs):
+                    await asyncio.sleep(0.05)
+        finally:
+            await manager.shutdown()
+        return jobs
+
+    jobs = asyncio.run(scenario())
+    assert all(job.status == "done" for job in jobs), [job.result for job in jobs]
+    assert all(job.result["n_fail"] == 0 for job in jobs), [job.result for job in jobs]
+
+
 # ------------------------------------------------ аргументы и проект проверяются
 def test_arguments_are_checked_like_mcp_does(client):
     """REST раньше передавал тело как есть: строка вместо списка деталей

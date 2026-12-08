@@ -764,7 +764,13 @@ class BuildWorker:
         self._out = self._dir / "result.bin"
         self._started = time.perf_counter()
         parent = os.getpid()
-        pid = self._spawn(parent)
+        try:
+            pid = self._spawn(parent)
+        except BaseException:
+            # Spawn/pickle может отказать до появления потомка. Убрать временный
+            # каталог результата: отказ в запуске не должен оставлять мусор.
+            self._cleanup()
+            raise
         self.pid = pid
         return self
 
@@ -794,14 +800,16 @@ class BuildWorker:
 
     @staticmethod
     def _needs_spawn() -> bool:
-        """Нужен ли spawn вместо fork. Задаётся один раз на процесс.
+        """На macOS всегда spawn: Accelerate/BLAS после fork падает SIGSEGV.
 
-        `DATUM_WORKER_SPAWN=1|0` — принудительно (для проверки и обхода).
+        Linux сохраняет быстрый fork; `DATUM_WORKER_SPAWN=1` включает spawn
+        там для диагностики. На macOS нет override в сторону fork: один такой
+        «оптимизационный» env-параметр возвращал бы исходный crash на реальных
+        проектах.
         """
-        forced = os.environ.get("DATUM_WORKER_SPAWN")
-        if forced is not None:
-            return forced not in ("0", "", "false")
-        return sys.platform == "darwin"
+        if sys.platform == "darwin":
+            return True
+        return os.environ.get("DATUM_WORKER_SPAWN") == "1"
 
     def _spawn_clean(self, parent: int) -> int:
         """Потомок отдельным процессом: fork() + exec за нас делает multiprocessing.
@@ -810,17 +818,24 @@ class BuildWorker:
         обязана состоять из пиклящихся объектов.
 
         Так и есть у настоящих операций: работа — `functools.partial` от функции
-        модуля, аргументы — словари и имена. Но `fork` умеет и замыкания, а
-        `spawn` — нет; поэтому если работа не пиклится, откатываемся на `fork`:
-        это лучше, чем отказ, и честно — замыкание в родителе обычно означает,
-        что геометрия там ещё не считалась, а значит `fork` и не сломается.
+        модуля, аргументы — словари и имена. Если непиклящаяся работа пришла на
+        Linux, сохраняется прежний fork. На macOS отказ выше обязателен: даже
+        если родитель ещё не считал геометрию, изоляция не может гадать, какой
+        код и какую BLAS инициализацию успеет выполнить до следующего запуска.
         """
         import multiprocessing as mp
         import pickle
 
         try:
             pickle.dumps((self.fn, self.args, self.kwargs))
-        except Exception:
+        except Exception as e:
+            # На macOS fork даже при штатной работе может уронить Accelerate /
+            # BLAS после многопоточной работы в родителе (SIGSEGV в libdispatch).
+            # Лучше ясный отказ здесь, чем молчаливый откат и смерть Python.
+            if sys.platform == "darwin":
+                raise TypeError(
+                    f"воркер macOS обязан передаваться через spawn; "
+                    f"работа не сериализуется: {type(e).__name__}: {e}") from e
             self._spawn_mode = "fork"
             pid = os.fork()
             if pid == 0:

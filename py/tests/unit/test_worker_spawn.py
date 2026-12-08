@@ -1,20 +1,16 @@
-"""Воркер на macOS: spawn вместо fork, потому что fork там ломается.
+"""macOS: spawn вместо fork для production-работ.
 
-Зачем отдельный файл. `test_worker.py` проверяет МЕХАНИКУ воркера — отмену,
-пределы, сборку мусора — и делает это замыканиями, которые `fork` наследует
-даром. `spawn` передаёт работу pickle'ом и замыкание не возьмёт, так что
-механику там проверять нечем: она гоняется через fork (`conftest` его
-оставляет).
-
-Здесь проверяется ровно то, ради чего spawn и заведён: сборка ПОСЛЕ того, как
-родитель уже посчитал геометрию. На macOS такой fork падает SIGTRAP
-(пул TBB, заведённый до fork), а настоящие операции Datum переживают spawn,
-потому что их работа — `functools.partial` от функции модуля.
+`test_worker.py` проверяет низкоуровневую механику отмены/лимитов, поэтому
+локально подменяет выбор старта на fork. Здесь проверяются production-гарантии:
+реальная операция сериализуется для spawn, выполняется после BLAS/геометрии в
+родителе, а непикляющаяся работа не откатывается на опасный macOS fork.
 """
 
 from __future__ import annotations
 
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +31,25 @@ def _geometry_in_parent() -> None:
     from datum.geom.measure import vol
 
     vol(diff(box(0, 10, 0, 20, 0, 5), [box(2, 8, 2, 18, 3, 6)]))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="spawn нужен только на macOS")
+def test_an_unpicklable_job_fails_closed_without_leaking_files():
+    """На macOS непикляющаяся работа не откатывается на fork и чистит temp.
+
+    Иначе скрытая лямбда в новом production-вызове снова включает опасный fork
+    после Accelerate, а отказ сериализации оставляет каталог результата.
+    """
+    from datum.build.worker import BuildWorker, WorkerLimits
+
+    temp = Path(tempfile.gettempdir())
+    before = {p.name for p in temp.glob("datum-worker-*")}
+    worker = BuildWorker(lambda: ({"status": "ok"}, b""), limits=WorkerLimits(wall_seconds=10))
+    with pytest.raises(TypeError, match="обязан передаваться через spawn"):
+        worker.start()
+    after = {p.name for p in temp.glob("datum-worker-*")}
+    assert after == before
+    assert worker.pid is None
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="spawn нужен только на macOS")
@@ -75,6 +90,24 @@ def _probe_env():
 
     return ({"status": "ok", "probe": os.environ.get("DATUM_SPAWN_PROBE", "нет"),
              "pid": os.getpid()}, b"")
+
+
+def test_unpicklable_job_never_forks_on_macos(monkeypatch):
+    """На macOS непиклящееся задание должно отказать до fork, а не падать в BLAS.
+
+    У некоторых задач в родителе уже был прогрет Accelerate; после fork потомок
+    падал SIGSEGV внутри libdispatch/cblas_dgemv. На Linux быстрый fork остаётся
+    допустимым. Симулируем платформу и непиклящуюся лямбду, сам os.fork заменяем
+    запретом — тест доказывает, что до него macOS-путь не доходит.
+    """
+    import datum.build.worker as module
+
+    worker = module.BuildWorker(lambda: ({"status": "ok"}, b""))
+    monkeypatch.setenv("DATUM_WORKER_SPAWN", "0")  # даже явный override не возвращает macOS fork
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module.os, "fork", lambda: pytest.fail("macOS не должен делать fork"))
+    with pytest.raises(TypeError, match="обязан передаваться через spawn"):
+        worker._spawn(123)
 
 
 def test_a_signal_does_not_reach_the_callers_process_group(monkeypatch):

@@ -296,26 +296,27 @@ def test_an_operation_can_ask_for_more_memory_on_every_surface():
             f"{module.__name__} не передаёт запас операции")
 
 
+def _guard_probe():
+    """Пиклящаяся работа-модуль для проверки перил в spawn-потомке."""
+    import builtins
+    import io
+    import os
+
+    return ({"status": "ok", "result": {
+        "open": builtins.open.__name__,
+        "io.open": io.open.__name__,
+        "os.open": os.open.__name__,
+        "__import__": builtins.__import__.__name__,
+    }}, b"")
+
+
 def test_the_guard_is_actually_installed_in_the_child():
     """Прямая проверка: без каталога проекта перил нет, с ним — есть."""
-
-    def body():
-        import builtins
-        import io
-        import os
-
-        return ({"status": "ok", "result": {
-            "open": builtins.open.__name__,
-            "io.open": io.open.__name__,
-            "os.open": os.open.__name__,
-            "__import__": builtins.__import__.__name__,
-        }}, b"")
-
-    without = BuildWorker(body, limits=WorkerLimits()).start().wait()
+    without = BuildWorker(_guard_probe, limits=WorkerLimits()).start().wait()
     assert set(without.payload["result"].values()) == {"open", "__import__"}
 
     with_rails = BuildWorker(
-        body, limits=WorkerLimits(project_dir="/tmp/п")).start().wait()
+        _guard_probe, limits=WorkerLimits(project_dir="/tmp/п")).start().wait()
     marks = with_rails.payload["result"]
     assert marks["open"] == "guarded_open"
     assert marks["io.open"] == "guarded_open"          # мина из pathlib
